@@ -10,6 +10,9 @@
 #include <cstring>
 #include <cstdio>
 #include <cstdlib>
+#include <cerrno>
+#include <cstdarg>
+#include <elf.h>
 #include <pthread.h>
 #include <atomic>
 #include <dirent.h>
@@ -18,6 +21,7 @@
 #include <link.h>
 #include <linux/memfd.h>
 #include <fcntl.h>
+#include <sstream>
 
 #include <deque>
 #include <mutex>
@@ -33,7 +37,7 @@ extern "C" {
 #include "UI/UIManager.h"
 #include "UI/InputHandler.h"
 #include "UI/KeyboardBridge.h"
-#include "Tabs.h"
+#include "UI/Tabs.h"
 
 extern "C" const uint8_t dex_data_start[];
 extern "C" const uint8_t dex_data_end[];
@@ -68,6 +72,8 @@ struct ActiveScript {
 static std::vector<ActiveScript> g_active_scripts;
 static std::mutex g_scriptsMtx;
 static int g_script_id_counter = 0;
+
+static void NameAnonymousExecMappings();
 
 void LogToFile(const char* level, const std::string& msg) {
     if (g_logFilePath.empty()) return;
@@ -196,14 +202,14 @@ void LoadConfigToCache() {
     FILE* f1 = fopen(configPath.c_str(), "r");
     if (f1) {
         fseek(f1, 0, SEEK_END); long fsize = ftell(f1); fseek(f1, 0, SEEK_SET);
-        if (fsize > 0 && fsize < 8192) { g_config_cache.resize(fsize); fread(&g_config_cache[0], 1, fsize, f1); }
+        if (fsize > 0 && fsize < 16384) { g_config_cache.resize(fsize); fread(&g_config_cache[0], 1, fsize, f1); }
         fclose(f1);
     }
     std::string scriptPath = dir + "/modmenu_script.js";
     FILE* f2 = fopen(scriptPath.c_str(), "r");
     if (f2) {
         fseek(f2, 0, SEEK_END); long fsize = ftell(f2); fseek(f2, 0, SEEK_SET);
-        if (fsize > 0 && fsize < 65536) { g_script_cache.resize(fsize); fread(&g_script_cache[0], 1, fsize, f2); }
+        if (fsize > 0 && fsize < 262144) { g_script_cache.resize(fsize); fread(&g_script_cache[0], 1, fsize, f2); }
         fclose(f2);
     }
 }
@@ -251,6 +257,7 @@ static gboolean ExecuteJsIdle(gpointer user_data) {
     }
     gum_script_set_message_handler(script, OnJsMessage, nullptr, nullptr);
     gum_script_load_sync(script, nullptr);
+    NameAnonymousExecMappings();
     std::lock_guard<std::mutex> lock(g_scriptsMtx);
     int new_id = ++g_script_id_counter;
     g_active_scripts.push_back({new_id, name, script});
@@ -329,54 +336,318 @@ void HideFridaThreadsLoop() {
     }
 }
 
+#ifndef PR_SET_VMA
+#define PR_SET_VMA 0x53564d41
+#endif
+#ifndef PR_SET_VMA_ANON_NAME
+#define PR_SET_VMA_ANON_NAME 0
+#endif
+
+struct MapRow {
+    uintptr_t begin;
+    uintptr_t end;
+    char perms[16];
+    std::string path;
+    unsigned long inode;
+};
+
+struct SegmentPlan {
+    uintptr_t raw;
+    uintptr_t start;
+    size_t map_len;
+    size_t file_len;
+    int prot;
+};
+
+struct HideOutcome {
+    int rc;
+    bool hit;
+};
+
+static std::atomic<bool> g_vmaNameOk{true};
+static std::atomic<int> g_hiddenSegments{0};
+static std::atomic<int> g_hideFailures{0};
+
+static std::string TrimLeft(const std::string& s) {
+    size_t i = s.find_first_not_of(" \t\r\n");
+    return i == std::string::npos ? std::string() : s.substr(i);
+}
+
+static std::vector<MapRow> ReadMapRows() {
+    std::vector<MapRow> out;
+    FILE* fp = fopen("/proc/self/maps", "r");
+    if (!fp) return out;
+    char line[1024];
+    while (fgets(line, sizeof(line), fp)) {
+        unsigned long long a = 0, b = 0, off = 0, ino = 0;
+        int maj = 0, min = 0;
+        char perms[16] = {0};
+        char path[768] = {0};
+        int n = sscanf(line, "%llx-%llx %15s %llx %x:%x %llu %767[^\n]",
+                       &a, &b, perms, &off, &maj, &min, &ino, path);
+        if (n < 6) continue;
+        MapRow r{};
+        r.begin = (uintptr_t)a;
+        r.end = (uintptr_t)b;
+        snprintf(r.perms, sizeof(r.perms), "%s", perms);
+        r.inode = (unsigned long)ino;
+        if (n >= 8) r.path = TrimLeft(path);
+        out.push_back(r);
+    }
+    fclose(fp);
+    return out;
+}
+
+static bool RowIsExecutable(const MapRow& r) { return r.perms[2] == 'x'; }
+static bool RowHasPath(const MapRow& r) { return !r.path.empty(); }
+
+static int ProtFromPerms(const char* perms) {
+    int p = 0;
+    if (perms[0] == 'r') p |= PROT_READ;
+    if (perms[1] == 'w') p |= PROT_WRITE;
+    if (perms[2] == 'x') p |= PROT_EXEC;
+    return p;
+}
+
+static const char* AnonVmaName() { return "jit-cache"; }
+
+static void ReportHide(const char* level, const char* fmt, ...) {
+    char buf[512];
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(buf, sizeof(buf), fmt, ap);
+    va_end(ap);
+    std::string line = std::string("[") + level + "] " + buf;
+    LogToFile("HIDE", line);
+    if (strcmp(level, "warn") == 0) PushJsLog(line);
+}
+
+static void NameAnonymousExecMappings() {
+    if (!g_vmaNameOk.load()) return;
+    std::vector<MapRow> rows = ReadMapRows();
+    for (const auto& r : rows) {
+        if (RowHasPath(r) || !RowIsExecutable(r)) continue;
+        errno = 0;
+        int rc = prctl(PR_SET_VMA, PR_SET_VMA_ANON_NAME,
+                       (unsigned long)r.begin,
+                       (unsigned long)(r.end - r.begin),
+                       (unsigned long)(uintptr_t)AnonVmaName());
+        if (rc == 0) continue;
+        if (errno == ENOSYS) {
+            g_vmaNameOk.store(false);
+            return;
+        }
+    }
+}
+
+static int FirstPageProt(uintptr_t addr) {
+    std::vector<MapRow> rows = ReadMapRows();
+    for (const auto& r : rows) {
+        if (addr >= r.begin && addr < r.end) return ProtFromPerms(r.perms);
+    }
+    return PROT_READ;
+}
+
+static bool RangeReadable(uintptr_t a, uintptr_t b) {
+    if (b <= a) return false;
+    std::vector<MapRow> rows = ReadMapRows();
+    uintptr_t cur = a;
+    while (cur < b) {
+        bool found = false;
+        for (const auto& r : rows) {
+            if (cur >= r.begin && cur < r.end) {
+                if (r.perms[0] != 'r') return false;
+                cur = r.end;
+                found = true;
+                break;
+            }
+        }
+        if (!found) return false;
+    }
+    return true;
+}
+
 void HideELFHeader() {
     Dl_info info;
-    if (dladdr((void*)HideELFHeader, &info) == 0 || !info.dli_fbase) return;
-    void* base = (void*)info.dli_fbase;
+    if (dladdr((void*)HideELFHeader, &info) == 0 || !info.dli_fbase) {
+        g_hideFailures.fetch_add(1);
+        ReportHide("warn", "HideELFHeader: dladdr failed");
+        return;
+    }
     long page_size = sysconf(_SC_PAGESIZE);
-    if (mprotect(base, page_size, PROT_READ | PROT_WRITE) == -1) return;
-    uint32_t* header = (uint32_t*)base;
-    *header = 0x00000000; 
-    mprotect(base, page_size, PROT_READ | PROT_EXEC);
+    if (page_size <= 0) {
+        g_hideFailures.fetch_add(1);
+        return;
+    }
+    unsigned char* base = (unsigned char*)info.dli_fbase;
+    if (base[0] != 0x7f || base[1] != 'E' || base[2] != 'L' || base[3] != 'F') {
+        ReportHide("info", "HideELFHeader: magic already cleared");
+        return;
+    }
+    int original = FirstPageProt((uintptr_t)base);
+    if (mprotect(base, (size_t)page_size, PROT_READ | PROT_WRITE) != 0) {
+        g_hideFailures.fetch_add(1);
+        ReportHide("warn", "HideELFHeader: mprotect RW failed errno=%d", errno);
+        return;
+    }
+    memset(base, 0, 4);
+    if (mprotect(base, (size_t)page_size, original) != 0) g_hideFailures.fetch_add(1);
+    ReportHide("info", "HideELFHeader: done");
 }
 
 static int hide_maps_by_memfd_cb(struct dl_phdr_info *info, size_t size, void *data) {
     Dl_info self_info;
-    if (dladdr((void*)hide_maps_by_memfd_cb, &self_info) == 0 || !self_info.dli_fname) return 0;
-    const char *real_path = self_info.dli_fname;
-    
-    if (!info->dlpi_name || !strstr(info->dlpi_name, real_path)) return 0;
+    if (dladdr((void*)hide_maps_by_memfd_cb, &self_info) == 0 || !self_info.dli_fbase) return 0;
+    uintptr_t self_base = (uintptr_t)self_info.dli_fbase;
+    if ((uintptr_t)info->dlpi_addr != self_base) return 0;
+
+    HideOutcome* out = (HideOutcome*)data;
+    if (!out) return 1;
+    out->hit = true;
 
     long page_size = sysconf(_SC_PAGESIZE);
+    if (page_size <= 0) { out->rc = -1; return 1; }
+    size_t ps = (size_t)page_size;
+
+    std::vector<SegmentPlan> plan;
+    uintptr_t lo = UINTPTR_MAX;
+    uintptr_t hi = 0;
+    uintptr_t relro_addr = 0;
+    size_t relro_len = 0;
 
     for (int i = 0; i < info->dlpi_phnum; i++) {
-        const ElfW(Phdr)* phdr = &info->dlpi_phdr[i];
-        if (phdr->p_type == PT_LOAD) {
-            void* seg_addr = (void*)(info->dlpi_addr + phdr->p_vaddr);
-            size_t seg_size = phdr->p_memsz;
-            size_t aligned_size = (seg_size + page_size - 1) & ~(page_size - 1);
-            
-            int memfd = syscall(SYS_memfd_create, "jit-cache", 1); 
-            if (memfd < 0) continue;
+        const ElfW(Phdr)* ph = &info->dlpi_phdr[i];
+        if (ph->p_type == PT_GNU_RELRO) {
+            relro_addr = (uintptr_t)info->dlpi_addr + ph->p_vaddr;
+            relro_len = ph->p_memsz;
+            continue;
+        }
+        if (ph->p_type != PT_LOAD || ph->p_memsz == 0) continue;
+        uintptr_t raw = (uintptr_t)info->dlpi_addr + ph->p_vaddr;
+        uintptr_t start = raw & ~(uintptr_t)(ps - 1);
+        uintptr_t end = (raw + ph->p_memsz + ps - 1) & ~(uintptr_t)(ps - 1);
+        if (end <= start) continue;
+        SegmentPlan s{};
+        s.raw = raw;
+        s.start = start;
+        s.map_len = end - start;
+        s.file_len = (size_t)ph->p_filesz;
+        s.prot = 0;
+        if (ph->p_flags & PF_R) s.prot |= PROT_READ;
+        if (ph->p_flags & PF_W) s.prot |= PROT_WRITE;
+        if (ph->p_flags & PF_X) s.prot |= PROT_EXEC;
+        if (start < lo) lo = start;
+        if (end > hi) hi = end;
+        plan.push_back(s);
+    }
 
-            if (ftruncate(memfd, aligned_size) == 0) {
-                pwrite(memfd, seg_addr, aligned_size, 0);
+    if (plan.empty() || hi <= lo) { out->rc = -1; return 1; }
 
-                int prot = 0;
-                if (phdr->p_flags & PF_R) prot |= PROT_READ;
-                if (phdr->p_flags & PF_W) prot |= PROT_WRITE;
-                if (phdr->p_flags & PF_X) prot |= PROT_EXEC;
-
-                mmap(seg_addr, aligned_size, prot, MAP_PRIVATE | MAP_FIXED, memfd, 0);
+    for (size_t i = 0; i + 1 < plan.size(); i++) {
+        for (size_t j = i + 1; j < plan.size(); j++) {
+            uintptr_t ai = plan[i].start;
+            uintptr_t bi = ai + plan[i].map_len;
+            uintptr_t aj = plan[j].start;
+            uintptr_t bj = aj + plan[j].map_len;
+            if (ai < bj && aj < bi) {
+                out->rc = -1;
+                g_hideFailures.fetch_add(1);
+                ReportHide("warn", "HideMapsModule: overlapping PT_LOAD, skipped");
+                return 1;
             }
-            close(memfd);
         }
     }
-    return 1; 
+
+    for (const auto& s : plan) {
+        if (!RangeReadable(s.start, s.start + s.map_len)) {
+            out->rc = -1;
+            g_hideFailures.fetch_add(1);
+            ReportHide("warn", "HideMapsModule: segment range not fully readable, skipped");
+            return 1;
+        }
+    }
+
+    long fd_long = syscall(SYS_memfd_create, AnonVmaName(), MFD_CLOEXEC);
+    if (fd_long < 0) {
+        out->rc = -1;
+        g_hideFailures.fetch_add(1);
+        ReportHide("warn", "HideMapsModule: memfd_create failed errno=%d", errno);
+        return 1;
+    }
+    int fd = (int)fd_long;
+
+    if (ftruncate(fd, (off_t)(hi - lo)) != 0) {
+        close(fd);
+        out->rc = -1;
+        g_hideFailures.fetch_add(1);
+        ReportHide("warn", "HideMapsModule: ftruncate failed errno=%d", errno);
+        return 1;
+    }
+
+    for (const auto& s : plan) {
+        ssize_t w = pwrite(fd, (const void*)s.start, s.map_len, (off_t)(s.start - lo));
+        if (w != (ssize_t)s.map_len) {
+            close(fd);
+            out->rc = -1;
+            g_hideFailures.fetch_add(1);
+            ReportHide("warn", "HideMapsModule: pwrite failed errno=%d", errno);
+            return 1;
+        }
+    }
+
+    int ok = 0;
+    for (const auto& s : plan) {
+        bool shared = (s.prot & PROT_WRITE) && !(s.prot & PROT_EXEC);
+        int flags = MAP_FIXED | (shared ? MAP_SHARED : MAP_PRIVATE);
+        void* got = mmap((void*)s.start, s.map_len, s.prot, flags, fd, (off_t)(s.start - lo));
+        if (got == MAP_FAILED && shared) {
+            got = mmap((void*)s.start, s.map_len, s.prot,
+                       MAP_PRIVATE | MAP_FIXED, fd, (off_t)(s.start - lo));
+        }
+        if (got == MAP_FAILED || got != (void*)s.start) {
+            g_hideFailures.fetch_add(1);
+            continue;
+        }
+        ok++;
+        if (s.prot & PROT_EXEC) {
+            __builtin___clear_cache((char*)s.start, (char*)(s.start + s.map_len));
+        }
+    }
+
+    if (relro_len) {
+        uintptr_t ra = relro_addr & ~(uintptr_t)(ps - 1);
+        uintptr_t re = (relro_addr + relro_len + ps - 1) & ~(uintptr_t)(ps - 1);
+        if (re > ra && RangeReadable(ra, re) && mprotect((void*)ra, re - ra, PROT_READ) != 0) {
+            g_hideFailures.fetch_add(1);
+        }
+    }
+
+    close(fd);
+
+    g_hiddenSegments.fetch_add(ok);
+    ReportHide("info", "HideMapsModule: %d/%zu segments", ok, plan.size());
+    out->rc = (ok == (int)plan.size()) ? 0 : -1;
+    return 1;
 }
 
+static std::mutex g_hideOnceMtx;
+static bool g_hideDone = false;
+
 void HideMapsModule() {
-    dl_iterate_phdr(hide_maps_by_memfd_cb, NULL);
+    std::lock_guard<std::mutex> lock(g_hideOnceMtx);
+    if (g_hideDone) {
+        ReportHide("info", "HideMapsModule: already applied");
+        return;
+    }
+    HideOutcome outcome{-1, false};
+    dl_iterate_phdr(hide_maps_by_memfd_cb, &outcome);
+    if (!outcome.hit) {
+        g_hideFailures.fetch_add(1);
+        ReportHide("warn", "HideMapsModule: self module not found in dl_iterate_phdr");
+        return;
+    }
+    if (outcome.rc == 0) g_hideDone = true;
+    else ReportHide("warn", "HideMapsModule: incomplete, will not retry automatically");
 }
 
 static void JsThreadEntry() {
@@ -419,7 +690,6 @@ jobject get_context(JNIEnv* env) {
 }
 
 jobject LoadDexLoader(JNIEnv* env, const std::string& cacheDir) {
-    LogToFile("INIT", "LoadDexLoader: Start");
     jobject parentLoader = nullptr;
     
     jclass activityThreadCls = env->FindClass("android/app/ActivityThread");
@@ -450,30 +720,29 @@ jobject LoadDexLoader(JNIEnv* env, const std::string& cacheDir) {
     
     if (env->ExceptionCheck() || !parentLoader) {
         env->ExceptionClear();
-        LogToFile("ERROR", "LoadDexLoader: Failed to get parentLoader");
         return nullptr;
     }
-    LogToFile("INIT", "LoadDexLoader: Got parentLoader");
 
     size_t dex_size = dex_data_end - dex_data_start;
-    LogToFile("INIT", "LoadDexLoader: Dex Size = " + std::to_string(dex_size));
-
     std::string dexPath = cacheDir + "/classes.dex";
     std::string optDir = cacheDir + "/oat";
     
-    remove(dexPath.c_str());
-
-    FILE* fp = fopen(dexPath.c_str(), "wb");
-    if (!fp) {
-        LogToFile("ERROR", "LoadDexLoader: fopen dexPath failed.");
-        return nullptr;
+    struct stat st;
+    bool needWrite = true;
+    if (stat(dexPath.c_str(), &st) == 0) {
+        if (st.st_size == dex_size) needWrite = false;
     }
-    fwrite(dex_data_start, 1, dex_size, fp);
-    fclose(fp);
 
-    chmod(dexPath.c_str(), 0444);
+    if (needWrite) {
+        remove(dexPath.c_str());
+        FILE* fp = fopen(dexPath.c_str(), "wb");
+        if (fp) {
+            fwrite(dex_data_start, 1, dex_size, fp);
+            fclose(fp);
+            chmod(dexPath.c_str(), 0444);
+        }
+    }
     mkdir(optDir.c_str(), 0777);
-    LogToFile("INIT", "LoadDexLoader: DEX written as classes.dex");
 
     jclass loaderCls = env->FindClass("dalvik/system/DexClassLoader");
     jmethodID ctor = env->GetMethodID(loaderCls, "<init>", "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/ClassLoader;)V");
@@ -485,13 +754,7 @@ jobject LoadDexLoader(JNIEnv* env, const std::string& cacheDir) {
     env->DeleteLocalRef(jOptPath);
     env->DeleteLocalRef(loaderCls);
 
-    if (env->ExceptionCheck() || !loader) {
-        CheckJniException(env, "LoadDexLoader Construct");
-        LogToFile("ERROR", "LoadDexLoader: DexClassLoader failed");
-        return nullptr;
-    }
-
-    LogToFile("INIT", "LoadDexLoader: Success (No unlink, safe)");
+    if (env->ExceptionCheck() || !loader) return nullptr;
     return loader;
 }
 
@@ -531,16 +794,49 @@ void RegisterRendererNatives(JNIEnv* env, jclass rendererCls) {
 
 void DelayHideTask() {
     sleep(3);
-    LogToFile("INIT", "DelayHideTask: Start");
-    if (Tabs::g_hide_so_info) {
-        HideMapsModule(); 
-        LogToFile("INIT", "DelayHideTask: HideMapsModule finished");
+    if (Tabs::g_hide_elf_header) HideELFHeader();
+    if (Tabs::g_hide_so_info) HideMapsModule();
+}
+
+void AutoStartScriptsThread() {
+    for (int i = 0; i < 1000 && !IsJsEngineReady(); i++) {
+        usleep(10000);
     }
-    if (Tabs::g_hide_elf_header) {
-        HideELFHeader();
-        LogToFile("INIT", "DelayHideTask: HideELFHeader finished");
+    if (!IsJsEngineReady()) return;
+
+    usleep(300000);
+
+    Tabs::LoadTemplatesFromFile();
+
+    std::vector<std::string> autoStartList;
+
+    if (!g_config_cache.empty()) {
+        std::string autoStartKey = "auto_start=";
+        size_t pos = g_config_cache.find(autoStartKey);
+        if (pos != std::string::npos) {
+            size_t end = g_config_cache.find("\n", pos);
+            std::string val = g_config_cache.substr(pos + autoStartKey.length(), end - pos - autoStartKey.length());
+            std::stringstream ss(val);
+            std::string item;
+            while (std::getline(ss, item, '|')) {
+                if (!item.empty()) autoStartList.push_back(item);
+            }
+        }
     }
-    LogToFile("INIT", "DelayHideTask: Done");
+
+    if (autoStartList.empty() && !Tabs::s_auto_start_scripts.empty()) {
+        autoStartList = Tabs::s_auto_start_scripts;
+    }
+
+    for (const auto& name : autoStartList) {
+        for (const auto& tmpl : Tabs::s_custom_templates) {
+            if (tmpl.first == name) {
+                ExecuteJs(tmpl.second, "[AutoStart] " + name);
+                break;
+            }
+        }
+        usleep(10000);
+    }
 }
 
 static void* init_thread(void* arg) {
@@ -549,101 +845,99 @@ static void* init_thread(void* arg) {
     
     InitJsEngine();
 
-    const char* targetCls = "com.example.application3.MyRenderer";
+    jobject context = nullptr;
     std::string cacheDir = "";
-    bool configChecked = false;
 
-    for (int retry = 0; retry < 20; retry++) {
-        sleep(1);
-        jobject context = get_context(env);
-        if (!context) { env->ExceptionClear(); continue; }
+    for (int retry = 0; retry < 200; retry++) {
+        context = get_context(env);
+        if (context) break;
+        env->ExceptionClear();
+        usleep(10000); 
+    }
 
-        if (cacheDir.empty()) {
-            jclass contextCls = env->GetObjectClass(context);
-            jmethodID getCacheDirMid = env->GetMethodID(contextCls, "getCacheDir", "()Ljava/io/File;");
-            jobject cacheDirFile = env->CallObjectMethod(context, getCacheDirMid);
-            if (cacheDirFile) {
-                jclass fileCls = env->GetObjectClass(cacheDirFile);
-                jmethodID getAbsolutePathMid = env->GetMethodID(fileCls, "getAbsolutePath", "()Ljava/lang/String;");
-                jstring pathStr = (jstring)env->CallObjectMethod(cacheDirFile, getAbsolutePathMid);
-                if (pathStr) {
-                    const char* pathChars = env->GetStringUTFChars(pathStr, nullptr);
-                    cacheDir = std::string(pathChars);
-                    env->ReleaseStringUTFChars(pathStr, pathChars);
-                }
-                env->DeleteLocalRef(cacheDirFile);
-            }
-            env->DeleteLocalRef(contextCls);
-            
-            jclass contextCls2 = env->GetObjectClass(context);
-            jmethodID getExtFilesDirMid = env->GetMethodID(contextCls2, "getExternalFilesDir", "(Ljava/lang/String;)Ljava/io/File;");
-            jobject extFilesDir = env->CallObjectMethod(context, getExtFilesDirMid, nullptr);
-            if (!extFilesDir) {
-                env->ExceptionClear();
-                jmethodID getFilesDirMid = env->GetMethodID(contextCls2, "getFilesDir", "()Ljava/io/File;");
-                extFilesDir = env->CallObjectMethod(context, getFilesDirMid);
-            }
-            if (extFilesDir) {
-                jclass fileCls = env->GetObjectClass(extFilesDir);
-                jmethodID getAbsolutePathMid = env->GetMethodID(fileCls, "getAbsolutePath", "()Ljava/lang/String;");
-                jstring pathStr = (jstring)env->CallObjectMethod(extFilesDir, getAbsolutePathMid);
-                if (pathStr) {
-                    const char* pathChars = env->GetStringUTFChars(pathStr, nullptr);
-                    g_files_dir = std::string(pathChars) + "/modmenu_log.txt";
-                    g_logFilePath = std::string(pathChars) + "/Frida_IMGUI_Log.txt";
-                    env->ReleaseStringUTFChars(pathStr, pathChars);
-                }
-                env->DeleteLocalRef(extFilesDir);
-            }
-            env->DeleteLocalRef(contextCls2);
-            LoadConfigToCache();
-            LogToFile("INIT", "init_thread: Context initialized");
+    if (!context) {
+        g_vm->DetachCurrentThread();
+        return nullptr;
+    }
+
+    jclass contextCls = env->GetObjectClass(context);
+    jmethodID getCacheDirMid = env->GetMethodID(contextCls, "getCacheDir", "()Ljava/io/File;");
+    jobject cacheDirFile = env->CallObjectMethod(context, getCacheDirMid);
+    if (cacheDirFile) {
+        jclass fileCls = env->GetObjectClass(cacheDirFile);
+        jmethodID getAbsolutePathMid = env->GetMethodID(fileCls, "getAbsolutePath", "()Ljava/lang/String;");
+        jstring pathStr = (jstring)env->CallObjectMethod(cacheDirFile, getAbsolutePathMid);
+        if (pathStr) {
+            const char* pathChars = env->GetStringUTFChars(pathStr, nullptr);
+            cacheDir = std::string(pathChars);
+            env->ReleaseStringUTFChars(pathStr, pathChars);
         }
+        env->DeleteLocalRef(cacheDirFile);
+    }
+    env->DeleteLocalRef(contextCls);
 
-        if (cacheDir.empty()) continue;
-
-        jobject loader = LoadDexLoader(env, cacheDir);
-        if (!loader) {
-            LogToFile("ERROR", "init_thread: loader is null");
-            continue;
+    jclass contextCls2 = env->GetObjectClass(context);
+    jmethodID getExtFilesDirMid = env->GetMethodID(contextCls2, "getExternalFilesDir", "(Ljava/lang/String;)Ljava/io/File;");
+    jobject extFilesDir = env->CallObjectMethod(context, getExtFilesDirMid, nullptr);
+    if (!extFilesDir) {
+        env->ExceptionClear();
+        jmethodID getFilesDirMid = env->GetMethodID(contextCls2, "getFilesDir", "()Ljava/io/File;");
+        extFilesDir = env->CallObjectMethod(context, getFilesDirMid);
+    }
+    if (extFilesDir) {
+        jclass fileCls = env->GetObjectClass(extFilesDir);
+        jmethodID getAbsolutePathMid = env->GetMethodID(fileCls, "getAbsolutePath", "()Ljava/lang/String;");
+        jstring pathStr = (jstring)env->CallObjectMethod(extFilesDir, getAbsolutePathMid);
+        if (pathStr) {
+            const char* pathChars = env->GetStringUTFChars(pathStr, nullptr);
+            g_files_dir = std::string(pathChars) + "/modmenu_log.txt";
+            g_logFilePath = std::string(pathChars) + "/Frida_IMGUI_Log.txt";
+            env->ReleaseStringUTFChars(pathStr, pathChars);
         }
-        
-        jclass rendererCls = LoadClassFromLoader(env, loader, targetCls);
-        if (!rendererCls) {
-            CheckJniException(env, "LoadClassFromLoader");
-            LogToFile("ERROR", "init_thread: rendererCls is null");
-            continue;
-        }
-        LogToFile("INIT", "init_thread: rendererCls found");
+        env->DeleteLocalRef(extFilesDir);
+    }
+    env->DeleteLocalRef(contextCls2);
+    LoadConfigToCache();
 
+    if (g_config_cache.find("hide_elf=1") != std::string::npos) Tabs::g_hide_elf_header = true;
+    if (g_config_cache.find("hide_soinfo=0") != std::string::npos) Tabs::g_hide_so_info = false;
+
+    jobject loader = LoadDexLoader(env, cacheDir);
+    if (!loader) {
+        g_vm->DetachCurrentThread();
+        return nullptr;
+    }
+    
+    const char* targetCls = "com.example.application3.MyRenderer";
+    jclass rendererCls = LoadClassFromLoader(env, loader, targetCls);
+    if (rendererCls) {
         RegisterRendererNatives(env, rendererCls);
         KeyboardBridge::Init(env, rendererCls, g_vm);
-
-        jmethodID getActivityMid = env->GetStaticMethodID(rendererCls, "getActivity", "()Landroid/app/Activity;");
-        jobject activity = env->CallStaticObjectMethod(rendererCls, getActivityMid);
-        if (!activity) { 
-            LogToFile("ERROR", "init_thread: activity is null");
-            env->DeleteLocalRef(rendererCls); 
-            continue; 
-        }
-
-        jmethodID createAndAttachMid = env->GetStaticMethodID(rendererCls, "createAndAttach", "(Landroid/app/Activity;)V");
-        env->CallStaticVoidMethod(rendererCls, createAndAttachMid, activity);
-        LogToFile("INIT", "init_thread: UI Attached");
-        
-        env->DeleteLocalRef(activity);
-        env->DeleteLocalRef(rendererCls);
-
-        if (g_config_cache.find("hide_elf=1") != std::string::npos) Tabs::g_hide_elf_header = true;
-        if (g_config_cache.find("hide_soinfo=0") != std::string::npos) Tabs::g_hide_so_info = false;
-        
-        if (Tabs::g_hide_elf_header || Tabs::g_hide_so_info) {
-            std::thread(DelayHideTask).detach();
-        }
-
-        break;
     }
-    LogToFile("INIT", "init_thread: End");
+
+    for (int retry = 0; retry < 500; retry++) {
+        if (rendererCls) {
+            jmethodID getActivityMid = env->GetStaticMethodID(rendererCls, "getActivity", "()Landroid/app/Activity;");
+            jobject activity = env->CallStaticObjectMethod(rendererCls, getActivityMid);
+            
+            if (activity) {
+                jmethodID createAndAttachMid = env->GetStaticMethodID(rendererCls, "createAndAttach", "(Landroid/app/Activity;)V");
+                env->CallStaticVoidMethod(rendererCls, createAndAttachMid, activity);
+                env->DeleteLocalRef(activity);
+                break;
+            }
+        }
+        env->ExceptionClear();
+        usleep(10000);
+    }
+
+    if (Tabs::g_hide_elf_header || Tabs::g_hide_so_info) {
+        std::thread(DelayHideTask).detach();
+    }
+
+    std::thread(AutoStartScriptsThread).detach();
+
+    if (rendererCls) env->DeleteLocalRef(rendererCls);
     g_vm->DetachCurrentThread();
     return nullptr;
 }

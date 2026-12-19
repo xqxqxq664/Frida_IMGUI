@@ -16,14 +16,12 @@ set_target_properties(frida-gumjs PROPERTIES
 
 set(SOURCES
     main.cpp
-    presets.cpp
     assets/dex_data.S
     UI/UIManager.cpp
     UI/InputHandler.cpp
     UI/Tabs.cpp
     UI/Tab_Log.cpp
     UI/Tab_Script.cpp
-    UI/Tab_Preset.cpp
     UI/Tab_Settings.cpp
     UI/KeyboardBridge.cpp
     ImGui/imgui.cpp
@@ -35,6 +33,16 @@ set(SOURCES
 )
 
 add_library(Frida_IMGUI SHARED ${SOURCES})
+
+target_compile_options(Frida_IMGUI PRIVATE
+    -ffunction-sections
+    -fdata-sections
+)
+
+target_link_options(Frida_IMGUI PRIVATE
+    -Wl,--exclude-libs,ALL
+    -Wl,--gc-sections
+)
 
 add_custom_command(TARGET Frida_IMGUI POST_BUILD
     COMMAND ${CMAKE_STRIP} --strip-unneeded $<TARGET_FILE:Frida_IMGUI>
