@@ -8,15 +8,33 @@ extern bool g_touch_penetration;
 
 namespace InputHandler {
 
+static bool  s_pendingUp = false;
+static float s_pendingX = 0.0f;
+static float s_pendingY = 0.0f;
+
 bool Handle(int action, float x, float y) {
     ImGuiIO& io = ImGui::GetIO();
 
     // 将触摸事件同步至 ImGui 上下文
     switch (action) {
-        case 0: io.AddMousePosEvent(x, y); io.AddMouseButtonEvent(0, true); break;
-        case 2: io.AddMousePosEvent(x, y); break;
-        case 1: io.AddMousePosEvent(x, y); io.AddMouseButtonEvent(0, false); break;
-        case 3: io.AddMouseButtonEvent(0, false); break;
+        case 0:
+            s_pendingUp = false;
+            io.AddMousePosEvent(x, y);
+            io.AddMouseButtonEvent(0, true);
+            break;
+        case 2:
+            io.AddMousePosEvent(x, y);
+            break;
+        case 1:
+            io.AddMousePosEvent(x, y);
+            s_pendingUp = true;
+            s_pendingX = x;
+            s_pendingY = y;
+            break;
+        case 3:
+            s_pendingUp = false;
+            io.AddMouseButtonEvent(0, false);
+            break;
         default: break;
     }
 
@@ -36,6 +54,14 @@ bool Handle(int action, float x, float y) {
     // 依赖 ImGui 自身的命中判定（WantCaptureMouse）
     // 大窗口未开启或触摸点在窗口外时返回 false，实现原生的触摸透传
     return io.WantCaptureMouse;
+}
+
+void FlushPendingUp() {
+    if (!s_pendingUp) return;
+    s_pendingUp = false;
+    ImGuiIO& io = ImGui::GetIO();
+    io.AddMousePosEvent(s_pendingX, s_pendingY);
+    io.AddMouseButtonEvent(0, false);
 }
 
 }

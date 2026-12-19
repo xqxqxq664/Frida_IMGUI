@@ -13,159 +13,198 @@ extern const char* GetLogFilePath();
 namespace Tabs {
     static const char* s_fps_limits[] = { "无限制", "120 FPS", "90 FPS", "60 FPS", "30 FPS", "15 FPS", "5 FPS" };
 
-    void ApplyTheme(int idx) {
-        ImGuiStyle& style = ImGui::GetStyle();
+    struct Swatch { const char* name; ImVec4 rgb; };
+
+    static const Swatch kBgSwatches[] = {
+        { "象牙白",   ImVec4(0.97f, 0.98f, 1.00f, 1.0f) },
+        { "冷白",     ImVec4(0.91f, 0.94f, 0.98f, 1.0f) },
+        { "暖白",     ImVec4(0.98f, 0.96f, 0.92f, 1.0f) },
+        { "浅灰",     ImVec4(0.80f, 0.83f, 0.87f, 1.0f) },
+        { "中灰",     ImVec4(0.44f, 0.47f, 0.51f, 1.0f) },
+        { "石板灰",   ImVec4(0.22f, 0.25f, 0.30f, 1.0f) },
+        { "深蓝灰",   ImVec4(0.10f, 0.14f, 0.21f, 1.0f) },
+        { "墨黑",     ImVec4(0.05f, 0.06f, 0.08f, 1.0f) },
+        { "墨绿",     ImVec4(0.06f, 0.11f, 0.09f, 1.0f) },
+        { "暗紫",     ImVec4(0.10f, 0.07f, 0.14f, 1.0f) },
+    };
+
+    static const Swatch kCtrlSwatches[] = {
+        { "淡蓝",     ImVec4(0.72f, 0.84f, 0.96f, 1.0f) },
+        { "天蓝",     ImVec4(0.45f, 0.70f, 0.92f, 1.0f) },
+        { "钢蓝",     ImVec4(0.28f, 0.48f, 0.72f, 1.0f) },
+        { "青瓷",     ImVec4(0.55f, 0.82f, 0.80f, 1.0f) },
+        { "薄荷",     ImVec4(0.62f, 0.88f, 0.72f, 1.0f) },
+        { "淡紫",     ImVec4(0.78f, 0.72f, 0.94f, 1.0f) },
+        { "暖橙",     ImVec4(0.94f, 0.72f, 0.52f, 1.0f) },
+        { "玫瑰",     ImVec4(0.92f, 0.66f, 0.70f, 1.0f) },
+        { "中性灰",   ImVec4(0.62f, 0.64f, 0.68f, 1.0f) },
+        { "深炭",     ImVec4(0.20f, 0.23f, 0.27f, 1.0f) },
+    };
+
+    static const Swatch kAccentSwatches[] = {
+        { "雾蓝",     ImVec4(0.32f, 0.52f, 0.78f, 1.0f) },
+        { "纯白",     ImVec4(1.00f, 1.00f, 1.00f, 1.0f) },
+        { "亮蓝",     ImVec4(0.26f, 0.59f, 0.98f, 1.0f) },
+        { "湖青",     ImVec4(0.20f, 0.72f, 0.76f, 1.0f) },
+        { "翠绿",     ImVec4(0.30f, 0.78f, 0.48f, 1.0f) },
+        { "琥珀",     ImVec4(0.92f, 0.68f, 0.24f, 1.0f) },
+        { "珊瑚",     ImVec4(0.94f, 0.45f, 0.42f, 1.0f) },
+        { "丁香",     ImVec4(0.68f, 0.48f, 0.88f, 1.0f) },
+        { "石墨",     ImVec4(0.30f, 0.33f, 0.38f, 1.0f) },
+        { "银灰",     ImVec4(0.78f, 0.82f, 0.88f, 1.0f) },
+    };
+
+    static const int kSwatchCount = IM_ARRAYSIZE(kBgSwatches);
+
+    static const char* BgName(int i)    { return kBgSwatches[i < 0 || i >= kSwatchCount ? 0 : i].name; }
+    static const char* CtrlName(int i)  { return kCtrlSwatches[i < 0 || i >= kSwatchCount ? 0 : i].name; }
+    static const char* AccentName(int i){ return kAccentSwatches[i < 0 || i >= kSwatchCount ? 0 : i].name; }
+
+    static float Luma(ImVec4 c) { return 0.2126f * c.x + 0.7152f * c.y + 0.0722f * c.z; }
+
+    static ImVec4 Mix(ImVec4 a, ImVec4 b, float t) {
+        return ImVec4(a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t,
+                      a.z + (b.z - a.z) * t, a.w + (b.w - a.w) * t);
+    }
+
+    static ImVec4 Shade(ImVec4 c, float amt) {
+        if (amt >= 0.0f) return ImVec4(c.x + (1.0f - c.x) * amt, c.y + (1.0f - c.y) * amt,
+                                       c.z + (1.0f - c.z) * amt, c.w);
+        float k = 1.0f + amt;
+        return ImVec4(c.x * k, c.y * k, c.z * k, c.w);
+    }
+
+    static ImVec4 Hover(ImVec4 c, bool light) { return Shade(c, light ? -0.12f : 0.14f); }
+    static ImVec4 Press(ImVec4 c, bool light) { return Shade(c, light ? -0.22f : 0.26f); }
+
+    static int ClampIdx(int v) { return v < 0 ? 0 : (v >= kSwatchCount ? kSwatchCount - 1 : v); }
+
+    static float ClampAlpha(float a) { return a < 0.10f ? 0.10f : (a > 0.98f ? 0.98f : a); }
+
+    static ImVec4 WithAlpha(ImVec4 c, float a) { return ImVec4(c.x, c.y, c.z, a); }
+
+    void ApplyColorScheme() {
+        ImGuiStyle& s = ImGui::GetStyle();
         ImGui::StyleColorsDark();
 
-        if (idx == 0) { 
-            style.Colors[ImGuiCol_Button]        = ImVec4(0.26f, 0.59f, 0.98f, 0.40f);
-            style.Colors[ImGuiCol_Header]        = ImVec4(0.26f, 0.59f, 0.98f, 0.31f);
-            style.Colors[ImGuiCol_HeaderHovered] = ImVec4(0.26f, 0.59f, 0.98f, 0.80f);
-            style.Colors[ImGuiCol_FrameBg]       = ImVec4(0.16f, 0.29f, 0.48f, 0.54f);
-            style.Colors[ImGuiCol_Tab]           = ImVec4(0.18f, 0.35f, 0.58f, 0.86f);
-            style.Colors[ImGuiCol_TabActive]     = ImVec4(0.20f, 0.41f, 0.68f, 1.00f);
-        } 
-        else if (idx == 1) { 
-            ImGui::StyleColorsLight();
-            style.Colors[ImGuiCol_WindowBg] = ImVec4(0.95f, 0.95f, 0.95f, 0.96f);
-            style.Colors[ImGuiCol_FrameBg]  = ImVec4(0.85f, 0.85f, 0.85f, 1.00f);
-            style.Colors[ImGuiCol_TitleBg]  = ImVec4(0.80f, 0.80f, 0.80f, 1.00f);
-            style.Colors[ImGuiCol_TitleBgActive] = ImVec4(0.70f, 0.70f, 0.70f, 1.00f);
-            style.Colors[ImGuiCol_Button]   = ImVec4(0.60f, 0.60f, 0.60f, 0.80f);
-            style.Colors[ImGuiCol_ButtonHovered] = ImVec4(0.70f, 0.70f, 0.70f, 0.90f);
-            style.Colors[ImGuiCol_Header]   = ImVec4(0.70f, 0.70f, 0.70f, 0.80f);
-            style.Colors[ImGuiCol_Tab]      = ImVec4(0.80f, 0.80f, 0.80f, 0.80f);
-            style.Colors[ImGuiCol_TabActive]= ImVec4(0.90f, 0.90f, 0.90f, 1.00f);
+        ImVec4 bg = kBgSwatches[ClampIdx(s_bgPreset)].rgb;
+        ImVec4 ctrl = kCtrlSwatches[ClampIdx(s_ctrlPreset)].rgb;
+        ImVec4 accent = kAccentSwatches[ClampIdx(s_accentPreset)].rgb;
+        float a = ClampAlpha(s_bgAlpha);
+
+        bool light = Luma(bg) > 0.55f;
+        ImVec4 txt = light ? ImVec4(0.13f, 0.16f, 0.21f, 1.0f) : ImVec4(0.94f, 0.96f, 1.00f, 1.0f);
+        ImVec4 dim = Mix(txt, bg, 0.45f);
+
+        if (Luma(accent) - Luma(bg) > -0.18f && Luma(accent) - Luma(bg) < 0.18f) {
+            accent = Mix(accent, light ? ImVec4(0.24f, 0.26f, 0.30f, 1.0f)
+                                      : ImVec4(0.86f, 0.90f, 0.96f, 1.0f), 0.65f);
         }
-        else if (idx == 2) { 
-            style.Colors[ImGuiCol_WindowBg]      = ImVec4(0.06f, 0.09f, 0.16f, 0.96f);
-            style.Colors[ImGuiCol_ChildBg]       = ImVec4(0.04f, 0.07f, 0.12f, 0.96f);
-            style.Colors[ImGuiCol_PopupBg]       = ImVec4(0.06f, 0.09f, 0.16f, 0.98f);
-            style.Colors[ImGuiCol_TitleBg]       = ImVec4(0.10f, 0.15f, 0.25f, 1.00f);
-            style.Colors[ImGuiCol_TitleBgActive] = ImVec4(0.15f, 0.25f, 0.45f, 1.00f);
-            style.Colors[ImGuiCol_FrameBg]       = ImVec4(0.15f, 0.20f, 0.30f, 0.80f);
-            style.Colors[ImGuiCol_FrameBgHovered]= ImVec4(0.20f, 0.30f, 0.45f, 0.80f);
-            style.Colors[ImGuiCol_Button]        = ImVec4(0.20f, 0.35f, 0.60f, 0.80f);
-            style.Colors[ImGuiCol_ButtonHovered] = ImVec4(0.25f, 0.45f, 0.75f, 0.90f);
-            style.Colors[ImGuiCol_Header]        = ImVec4(0.20f, 0.35f, 0.60f, 0.50f);
-            style.Colors[ImGuiCol_HeaderHovered] = ImVec4(0.25f, 0.45f, 0.75f, 0.80f);
-            style.Colors[ImGuiCol_Tab]           = ImVec4(0.12f, 0.20f, 0.35f, 0.80f);
-            style.Colors[ImGuiCol_TabActive]     = ImVec4(0.20f, 0.35f, 0.60f, 1.00f);
-            style.Colors[ImGuiCol_CheckMark]     = ImVec4(0.40f, 0.70f, 1.00f, 1.00f);
-            style.Colors[ImGuiCol_SliderGrab]    = ImVec4(0.30f, 0.50f, 0.80f, 1.00f);
-        }
-        else if (idx == 3) { 
-            style.Colors[ImGuiCol_WindowBg]      = ImVec4(0.10f, 0.06f, 0.14f, 0.96f);
-            style.Colors[ImGuiCol_ChildBg]       = ImVec4(0.08f, 0.04f, 0.10f, 0.96f);
-            style.Colors[ImGuiCol_PopupBg]       = ImVec4(0.10f, 0.06f, 0.14f, 0.98f);
-            style.Colors[ImGuiCol_TitleBg]       = ImVec4(0.16f, 0.10f, 0.22f, 1.00f);
-            style.Colors[ImGuiCol_TitleBgActive] = ImVec4(0.28f, 0.15f, 0.40f, 1.00f);
-            style.Colors[ImGuiCol_FrameBg]       = ImVec4(0.22f, 0.15f, 0.28f, 0.80f);
-            style.Colors[ImGuiCol_FrameBgHovered]= ImVec4(0.30f, 0.20f, 0.38f, 0.80f);
-            style.Colors[ImGuiCol_Button]        = ImVec4(0.40f, 0.20f, 0.50f, 0.80f);
-            style.Colors[ImGuiCol_ButtonHovered] = ImVec4(0.50f, 0.30f, 0.65f, 0.90f);
-            style.Colors[ImGuiCol_Header]        = ImVec4(0.40f, 0.20f, 0.50f, 0.50f);
-            style.Colors[ImGuiCol_HeaderHovered] = ImVec4(0.50f, 0.30f, 0.65f, 0.80f);
-            style.Colors[ImGuiCol_Tab]           = ImVec4(0.20f, 0.12f, 0.28f, 0.80f);
-            style.Colors[ImGuiCol_TabActive]     = ImVec4(0.40f, 0.20f, 0.50f, 1.00f);
-            style.Colors[ImGuiCol_CheckMark]     = ImVec4(0.80f, 0.40f, 1.00f, 1.00f);
-            style.Colors[ImGuiCol_SliderGrab]    = ImVec4(0.60f, 0.30f, 0.80f, 1.00f);
-        }
-        else if (idx == 4) { 
-            style.Colors[ImGuiCol_WindowBg]      = ImVec4(0.04f, 0.08f, 0.06f, 0.96f);
-            style.Colors[ImGuiCol_ChildBg]       = ImVec4(0.02f, 0.06f, 0.04f, 0.96f);
-            style.Colors[ImGuiCol_PopupBg]       = ImVec4(0.04f, 0.08f, 0.06f, 0.98f);
-            style.Colors[ImGuiCol_TitleBg]       = ImVec4(0.08f, 0.15f, 0.10f, 1.00f);
-            style.Colors[ImGuiCol_TitleBgActive] = ImVec4(0.15f, 0.35f, 0.20f, 1.00f);
-            style.Colors[ImGuiCol_FrameBg]       = ImVec4(0.10f, 0.22f, 0.15f, 0.80f);
-            style.Colors[ImGuiCol_FrameBgHovered]= ImVec4(0.15f, 0.30f, 0.20f, 0.80f);
-            style.Colors[ImGuiCol_Button]        = ImVec4(0.20f, 0.50f, 0.30f, 0.80f);
-            style.Colors[ImGuiCol_ButtonHovered] = ImVec4(0.25f, 0.65f, 0.40f, 0.90f);
-            style.Colors[ImGuiCol_Header]        = ImVec4(0.20f, 0.50f, 0.30f, 0.50f);
-            style.Colors[ImGuiCol_HeaderHovered] = ImVec4(0.25f, 0.65f, 0.40f, 0.80f);
-            style.Colors[ImGuiCol_Tab]           = ImVec4(0.10f, 0.25f, 0.15f, 0.80f);
-            style.Colors[ImGuiCol_TabActive]     = ImVec4(0.20f, 0.50f, 0.30f, 1.00f);
-            style.Colors[ImGuiCol_CheckMark]     = ImVec4(0.30f, 1.00f, 0.50f, 1.00f);
-            style.Colors[ImGuiCol_SliderGrab]    = ImVec4(0.20f, 0.70f, 0.40f, 1.00f);
-        }
-        else if (idx == 5) { 
-            style.Colors[ImGuiCol_WindowBg]      = ImVec4(0.10f, 0.05f, 0.06f, 0.96f);
-            style.Colors[ImGuiCol_ChildBg]       = ImVec4(0.08f, 0.03f, 0.04f, 0.96f);
-            style.Colors[ImGuiCol_PopupBg]       = ImVec4(0.10f, 0.05f, 0.06f, 0.98f);
-            style.Colors[ImGuiCol_TitleBg]       = ImVec4(0.18f, 0.08f, 0.10f, 1.00f);
-            style.Colors[ImGuiCol_TitleBgActive] = ImVec4(0.40f, 0.15f, 0.20f, 1.00f);
-            style.Colors[ImGuiCol_FrameBg]       = ImVec4(0.25f, 0.12f, 0.15f, 0.80f);
-            style.Colors[ImGuiCol_FrameBgHovered]= ImVec4(0.35f, 0.18f, 0.22f, 0.80f);
-            style.Colors[ImGuiCol_Button]        = ImVec4(0.50f, 0.20f, 0.25f, 0.80f);
-            style.Colors[ImGuiCol_ButtonHovered] = ImVec4(0.65f, 0.30f, 0.35f, 0.90f);
-            style.Colors[ImGuiCol_Header]        = ImVec4(0.50f, 0.20f, 0.25f, 0.50f);
-            style.Colors[ImGuiCol_HeaderHovered] = ImVec4(0.65f, 0.30f, 0.35f, 0.80f);
-            style.Colors[ImGuiCol_Tab]           = ImVec4(0.25f, 0.10f, 0.12f, 0.80f);
-            style.Colors[ImGuiCol_TabActive]     = ImVec4(0.50f, 0.20f, 0.25f, 1.00f);
-            style.Colors[ImGuiCol_CheckMark]     = ImVec4(1.00f, 0.40f, 0.40f, 1.00f);
-            style.Colors[ImGuiCol_SliderGrab]    = ImVec4(0.80f, 0.30f, 0.30f, 1.00f);
-        }
-        else if (idx == 6) { 
-            style.Colors[ImGuiCol_WindowBg]      = ImVec4(0.05f, 0.10f, 0.12f, 0.96f);
-            style.Colors[ImGuiCol_ChildBg]       = ImVec4(0.03f, 0.08f, 0.10f, 0.96f);
-            style.Colors[ImGuiCol_PopupBg]       = ImVec4(0.05f, 0.10f, 0.12f, 0.98f);
-            style.Colors[ImGuiCol_TitleBg]       = ImVec4(0.08f, 0.18f, 0.22f, 1.00f);
-            style.Colors[ImGuiCol_TitleBgActive] = ImVec4(0.15f, 0.40f, 0.45f, 1.00f);
-            style.Colors[ImGuiCol_FrameBg]       = ImVec4(0.10f, 0.25f, 0.30f, 0.80f);
-            style.Colors[ImGuiCol_FrameBgHovered]= ImVec4(0.15f, 0.35f, 0.40f, 0.80f);
-            style.Colors[ImGuiCol_Button]        = ImVec4(0.20f, 0.55f, 0.60f, 0.80f);
-            style.Colors[ImGuiCol_ButtonHovered] = ImVec4(0.25f, 0.70f, 0.75f, 0.90f);
-            style.Colors[ImGuiCol_Header]        = ImVec4(0.20f, 0.55f, 0.60f, 0.50f);
-            style.Colors[ImGuiCol_HeaderHovered] = ImVec4(0.25f, 0.70f, 0.75f, 0.80f);
-            style.Colors[ImGuiCol_Tab]           = ImVec4(0.10f, 0.25f, 0.28f, 0.80f);
-            style.Colors[ImGuiCol_TabActive]     = ImVec4(0.20f, 0.55f, 0.60f, 1.00f);
-            style.Colors[ImGuiCol_CheckMark]     = ImVec4(0.40f, 1.00f, 1.00f, 1.00f);
-            style.Colors[ImGuiCol_SliderGrab]    = ImVec4(0.30f, 0.80f, 0.80f, 1.00f);
-        }
-        else if (idx == 7) { 
-            style.Colors[ImGuiCol_WindowBg]      = ImVec4(0.12f, 0.12f, 0.12f, 0.96f);
-            style.Colors[ImGuiCol_ChildBg]       = ImVec4(0.10f, 0.10f, 0.10f, 0.96f);
-            style.Colors[ImGuiCol_PopupBg]       = ImVec4(0.12f, 0.12f, 0.12f, 0.98f);
-            style.Colors[ImGuiCol_TitleBg]       = ImVec4(0.18f, 0.18f, 0.18f, 1.00f);
-            style.Colors[ImGuiCol_TitleBgActive] = ImVec4(0.25f, 0.25f, 0.25f, 1.00f);
-            style.Colors[ImGuiCol_FrameBg]       = ImVec4(0.20f, 0.20f, 0.20f, 0.80f);
-            style.Colors[ImGuiCol_FrameBgHovered]= ImVec4(0.28f, 0.28f, 0.28f, 0.80f);
-            style.Colors[ImGuiCol_Button]        = ImVec4(0.30f, 0.30f, 0.30f, 0.80f);
-            style.Colors[ImGuiCol_ButtonHovered] = ImVec4(0.40f, 0.40f, 0.40f, 0.90f);
-            style.Colors[ImGuiCol_Header]        = ImVec4(0.30f, 0.30f, 0.30f, 0.50f);
-            style.Colors[ImGuiCol_HeaderHovered] = ImVec4(0.40f, 0.40f, 0.40f, 0.80f);
-            style.Colors[ImGuiCol_Tab]           = ImVec4(0.15f, 0.15f, 0.15f, 0.80f);
-            style.Colors[ImGuiCol_TabActive]     = ImVec4(0.30f, 0.30f, 0.30f, 1.00f);
-            style.Colors[ImGuiCol_CheckMark]     = ImVec4(1.00f, 1.00f, 1.00f, 1.00f);
-            style.Colors[ImGuiCol_SliderGrab]    = ImVec4(0.60f, 0.60f, 0.60f, 1.00f);
-        }
-        else if (idx == 8) { 
-            ImGui::StyleColorsLight();
-            style.Colors[ImGuiCol_WindowBg]      = ImVec4(0.92f, 0.92f, 0.92f, 0.98f);
-            style.Colors[ImGuiCol_TitleBg]       = ImVec4(0.85f, 0.85f, 0.85f, 1.00f);
-            style.Colors[ImGuiCol_TitleBgActive] = ImVec4(0.80f, 0.80f, 0.80f, 1.00f);
-            style.Colors[ImGuiCol_Button]        = ImVec4(0.75f, 0.75f, 0.75f, 0.80f);
-            style.Colors[ImGuiCol_ButtonHovered] = ImVec4(0.65f, 0.65f, 0.65f, 1.00f);
-            style.Colors[ImGuiCol_CheckMark]     = ImVec4(0.30f, 0.30f, 0.30f, 1.00f);
+        ImVec4 ctrlAdj = Mix(ctrl, txt, 0.12f);
+        ImVec4 surface = Shade(bg, light ? -0.04f : 0.06f);
+        ImVec4 popup = Shade(bg, light ? -0.02f : 0.09f);
+        ImVec4 title = Shade(bg, light ? -0.10f : 0.13f);
+        ImVec4 border = Mix(txt, bg, 0.76f);
+        float titleA = a + (1.0f - a) * 0.55f;
+        float popupA = a + (1.0f - a) * 0.30f;
+        float childA = a + (1.0f - a) * 0.15f;
+
+        s.Colors[ImGuiCol_Text]                  = txt;
+        s.Colors[ImGuiCol_TextDisabled]          = dim;
+        s.Colors[ImGuiCol_WindowBg]              = WithAlpha(bg, a);
+        s.Colors[ImGuiCol_ChildBg]               = WithAlpha(surface, childA);
+        s.Colors[ImGuiCol_PopupBg]               = WithAlpha(popup, popupA);
+        s.Colors[ImGuiCol_Border]                = border;
+        s.Colors[ImGuiCol_BorderShadow]          = ImVec4(0, 0, 0, 0);
+        s.Colors[ImGuiCol_TitleBg]               = WithAlpha(title, titleA);
+        s.Colors[ImGuiCol_TitleBgCollapsed]      = WithAlpha(title, titleA);
+        s.Colors[ImGuiCol_TitleBgActive]         = WithAlpha(Shade(title, light ? -0.06f : 0.10f), titleA);
+        s.Colors[ImGuiCol_MenuBarBg]             = WithAlpha(surface, childA);
+        s.Colors[ImGuiCol_ScrollbarBg]           = WithAlpha(surface, 0.35f);
+        s.Colors[ImGuiCol_ScrollbarGrab]         = ctrlAdj;
+        s.Colors[ImGuiCol_ScrollbarGrabHovered]  = Hover(ctrlAdj, light);
+        s.Colors[ImGuiCol_ScrollbarGrabActive]   = Press(ctrlAdj, light);
+        s.Colors[ImGuiCol_FrameBg]               = Mix(ctrlAdj, bg, 0.28f);
+        s.Colors[ImGuiCol_FrameBgHovered]        = Hover(ctrlAdj, light);
+        s.Colors[ImGuiCol_FrameBgActive]         = Press(ctrlAdj, light);
+        s.Colors[ImGuiCol_Button]                = ctrlAdj;
+        s.Colors[ImGuiCol_ButtonHovered]         = Hover(ctrlAdj, light);
+        s.Colors[ImGuiCol_ButtonActive]          = Press(ctrlAdj, light);
+        s.Colors[ImGuiCol_Header]                = Mix(ctrlAdj, bg, 0.20f);
+        s.Colors[ImGuiCol_HeaderHovered]         = Hover(ctrlAdj, light);
+        s.Colors[ImGuiCol_HeaderActive]          = Press(ctrlAdj, light);
+        s.Colors[ImGuiCol_Separator]             = border;
+        s.Colors[ImGuiCol_SeparatorHovered]      = Hover(border, light);
+        s.Colors[ImGuiCol_SeparatorActive]       = accent;
+        s.Colors[ImGuiCol_ResizeGrip]            = Mix(ctrlAdj, bg, 0.35f);
+        s.Colors[ImGuiCol_ResizeGripHovered]     = ctrlAdj;
+        s.Colors[ImGuiCol_ResizeGripActive]      = accent;
+        s.Colors[ImGuiCol_Tab]                   = Mix(ctrlAdj, bg, 0.42f);
+        s.Colors[ImGuiCol_TabHovered]            = Hover(Mix(ctrlAdj, bg, 0.42f), light);
+        s.Colors[ImGuiCol_TabActive]             = ctrlAdj;
+        s.Colors[ImGuiCol_CheckMark]             = accent;
+        s.Colors[ImGuiCol_SliderGrab]            = accent;
+        s.Colors[ImGuiCol_SliderGrabActive]      = Press(accent, light);
+        s.Colors[ImGuiCol_TextSelectedBg]        = WithAlpha(accent, 0.38f);
+        s.Colors[ImGuiCol_DragDropTarget]        = accent;
+        s.Colors[ImGuiCol_NavHighlight]          = accent;
+    }
+
+    void FillSwatchNames(const char** bg, const char** ctrl, const char** accent, int n) {
+        for (int i = 0; i < n && i < kSwatchCount; ++i) {
+            bg[i] = BgName(i);
+            ctrl[i] = CtrlName(i);
+            accent[i] = AccentName(i);
         }
     }
 
+    int SwatchCount() { return kSwatchCount; }
+
     void DrawSettingsTab() {
-        const char* themes[] = { "默认暗黑", "明亮模式", "深邃蓝", "暗夜紫", "赛博绿", "樱桃红", "海洋青", "极简黑白", "极简灰白" };
-        ImGui::Text("主题色");
-        ImGui::SetNextItemWidth(-1);
-        if (ImGui::Combo("##theme", &s_themeIdx, themes, IM_ARRAYSIZE(themes))) {
-            ApplyTheme(s_themeIdx);
+        static const char* bgNames[16];
+        static const char* ctrlNames[16];
+        static const char* accentNames[16];
+        static bool namesReady = false;
+        if (!namesReady) {
+            FillSwatchNames(bgNames, ctrlNames, accentNames, SwatchCount());
+            namesReady = true;
+        }
+        int count = SwatchCount();
+
+        if (ImGui::CollapsingHeader("UI 外观")) {
+            ImGui::Text("背景板颜色");
+            ImGui::SetNextItemWidth(-1);
+            if (ImGui::Combo("##bg_preset", &s_bgPreset, bgNames, count)) ApplyColorScheme();
+
+            ImGui::Spacing();
+            ImGui::Text("控件颜色");
+            ImGui::SetNextItemWidth(-1);
+            if (ImGui::Combo("##ctrl_preset", &s_ctrlPreset, ctrlNames, count)) ApplyColorScheme();
+
+            ImGui::Spacing();
+            ImGui::Text("强调色");
+            ImGui::SetNextItemWidth(-1);
+            if (ImGui::Combo("##accent_preset", &s_accentPreset, accentNames, count)) ApplyColorScheme();
+
+            ImGui::Spacing();
+            ImGui::Text("UI 缩放：%.2f", s_uiScale);
+            ImGui::SetNextItemWidth(-1);
+            if (ImGui::SliderFloat("##uiscale", &s_uiScale, 0.5f, 2.5f, "%.2f")) {
+                ImGui::GetIO().FontGlobalScale = s_uiScale;
+            }
+
+            ImGui::Spacing();
+            ImGui::Text("背景不透明度：%.2f", s_bgAlpha);
+            ImGui::SetNextItemWidth(-1);
+            if (ImGui::SliderFloat("##bgalpha", &s_bgAlpha, 0.10f, 0.98f, "%.2f")) ApplyColorScheme();
+
+            ImGui::Spacing();
+            ImGui::Text("圆角程度：%.2f", s_roundLevel);
+            ImGui::SetNextItemWidth(-1);
+            ImGui::SliderFloat("##round", &s_roundLevel, 0.0f, 1.0f, "%.2f");
         }
 
         ImGui::Spacing();
-        ImGui::Text("UI 缩放：%.2f", s_uiScale);
-        ImGui::SetNextItemWidth(-1);
-        if (ImGui::SliderFloat("##uiscale", &s_uiScale, 0.5f, 2.5f)) { 
-            ImGui::GetIO().FontGlobalScale = s_uiScale; 
-        }
-        
-        ImGui::Spacing(); 
 
         if (ImGui::Checkbox("小悬浮球触摸穿透", &s_touch_penetration)) {
             g_touch_penetration = s_touch_penetration;
@@ -197,16 +236,6 @@ namespace Tabs {
 
         ImGui::Spacing(); ImGui::Separator(); ImGui::Spacing();
 
-        if (ImGui::CollapsingHeader("默认设置配置", ImGuiTreeNodeFlags_DefaultOpen)) {
-            ImGui::Text("默认 So 名称");
-            ImGui::SetNextItemWidth(-1);
-            ImGui::InputText("##so_name", s_default_so_name, sizeof(s_default_so_name), ImGuiInputTextFlags_CallbackAlways, InputTextCallback, s_default_so_name);
-            if (ImGui::IsItemActivated()) { KeyboardBridge::SetActiveBuffer(s_default_so_name, sizeof(s_default_so_name)); KeyboardBridge::Show(); }
-            if (ImGui::IsItemDeactivated()) { KeyboardBridge::Hide(); }
-        }
-
-        ImGui::Spacing(); ImGui::Separator(); ImGui::Spacing();
-
         if (ImGui::CollapsingHeader("界面标签页显示设置", ImGuiTreeNodeFlags_DefaultOpen)) {
             ImGui::Checkbox("脚本页", &s_show_tab_script);
             ImGui::SameLine();
@@ -215,9 +244,7 @@ namespace Tabs {
             ImGui::Checkbox("管理页", &s_show_tab_manage);
             
             ImGui::Checkbox("日志页", &s_show_tab_log);
-            ImGui::SameLine();
-            ImGui::Checkbox("预设页", &s_show_tab_presets);
-            
+
             bool true_val = true;
             ImGui::BeginDisabled();
             ImGui::Checkbox("设置页(常驻)", &true_val);
@@ -258,12 +285,16 @@ namespace Tabs {
                 }
             }
             
-            s_uiScale = 1.0f;
-            ImGui::GetIO().FontGlobalScale = 1.0f;
+            s_uiScale = 1.02f;
+            s_roundLevel = 0.80f;
+            s_bgPreset = 1;
+            s_ctrlPreset = 0;
+            s_accentPreset = 2;
+            s_bgAlpha = 0.90f;
+            ImGui::GetIO().FontGlobalScale = s_uiScale;
             s_showFps = false;
             s_fps_limit_idx = 0;
-            s_themeIdx = 2; 
-            ApplyTheme(2);
+            ApplyColorScheme();
             
             s_touch_penetration = false;
             g_touch_penetration = false;
@@ -276,9 +307,7 @@ namespace Tabs {
             s_show_tab_manage = true;
             s_show_tab_settings = true;
             s_show_tab_log = true;
-            s_show_tab_presets = true;
-            snprintf(s_default_so_name, sizeof(s_default_so_name), "libil2cpp.so");
-            
+
             s_auto_stop_enable = false;
             s_auto_stop_interval = 5;
 
@@ -286,15 +315,6 @@ namespace Tabs {
             g_fab_y = -1;
             snprintf(s_scriptBuf, sizeof(s_scriptBuf), "console.log('Hello Frida GumJS!');\n");
 
-            snprintf(s_nc_offset, sizeof(s_nc_offset), "0x0");
-            snprintf(s_nc_hook_offset, sizeof(s_nc_hook_offset), "");
-            s_nc_arg_count = 1;
-            snprintf(s_nc_arg_count_str, sizeof(s_nc_arg_count_str), "1");
-            snprintf(s_nc_arg_content[0], sizeof(s_nc_arg_content[0]), "0x0");
-            s_nc_arg_type[0] = 2;
-            snprintf(s_nc_call_count_str, sizeof(s_nc_call_count_str), "1");
-            snprintf(s_nc_interval_str, sizeof(s_nc_interval_str), "10");
-            
             ImGui::OpenPopup("删除成功");
         }
 
@@ -311,6 +331,7 @@ namespace Tabs {
         ImGui::Spacing(); ImGui::Separator(); ImGui::Spacing();
         ImGui::Text("分辨率：%d x %d", UIManager::GetWidth(), UIManager::GetHeight());
         ImGui::Text("ImGui 版本：%s", IMGUI_VERSION);
+        ImGui::Text("项目版本：1.1.1");
         ImGui::Text("状态：运行中");
         if (s_showFps) { ImGui::Spacing(); ImGui::Text("FPS：%.1f", ImGui::GetIO().Framerate); }
 

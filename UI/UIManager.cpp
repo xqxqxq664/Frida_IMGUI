@@ -1,6 +1,7 @@
 #include "UIManager.h"
 #include "Tabs.h"
 #include "KeyboardBridge.h"
+#include "InputHandler.h"
 
 #include <GLES3/gl3.h>
 #include <cmath>
@@ -21,24 +22,32 @@ static bool  g_ready    = false;
 static int   g_w        = 1080;
 static int   g_h        = 2360;
 static bool  g_showMenu = true;
-static GLuint g_fab_texture = 0; 
+static GLuint g_fab_texture = 0;
 
 static bool   g_is_dragging = false;
 static ImVec2 g_drag_offset;
 static ImVec2 g_mouse_down_pos;
+
+static void ApplyRounding() {
+    float v = Tabs::s_roundLevel;
+    if (v < 0.0f) v = 0.0f;
+    if (v > 1.0f) v = 1.0f;
+    ImGuiStyle& style = ImGui::GetStyle();
+    style.WindowRounding    = 4.0f + 24.0f * v;
+    style.ChildRounding     = 2.0f + 20.0f * v;
+    style.FrameRounding     = 2.0f + 20.0f * v;
+    style.PopupRounding     = 2.0f + 20.0f * v;
+    style.ScrollbarRounding = 2.0f + 20.0f * v;
+    style.GrabRounding      = 2.0f + 20.0f * v;
+    style.TabRounding       = 2.0f + 16.0f * v;
+}
 
 static void ApplyStyle() {
     ImGuiStyle& style = ImGui::GetStyle();
     style.FramePadding   = ImVec2(12, 10);
     style.ItemSpacing    = ImVec2(14, 14);
     style.WindowPadding  = ImVec2(16, 16);
-    style.WindowRounding    = 16.0f;
-    style.ChildRounding     = 12.0f;
-    style.FrameRounding     = 12.0f;
-    style.PopupRounding     = 12.0f;
-    style.ScrollbarRounding = 12.0f;
-    style.GrabRounding      = 12.0f;
-    style.TabRounding       = 10.0f;
+    ApplyRounding();
 }
 
 void Init() {
@@ -48,7 +57,8 @@ void Init() {
     ImGuiIO& io = ImGui::GetIO();
     
     io.Fonts->AddFontFromMemoryTTF((void*)font_v, font_v_size, 28.0f, NULL, io.Fonts->GetGlyphRangesChineseFull());
-    ImGui::StyleColorsDark();
+    io.FontGlobalScale = Tabs::s_uiScale;
+    Tabs::ApplyColorScheme();
     ApplyStyle();
     ImGui_ImplOpenGL3_Init("#version 300 es");
     glEnable(GL_BLEND);
@@ -91,14 +101,17 @@ void OnFrame() {
 
     if (!g_ready) return;
 
+    ApplyRounding();
+
     ImGuiIO& io = ImGui::GetIO();
     io.DisplaySize = ImVec2((float)g_w, (float)g_h);
 
     ImGui_ImplOpenGL3_NewFrame();
     ImGui_ImplAndroid_NewFrame(g_w, g_h);
     ImGui::NewFrame();
+    InputHandler::FlushPendingUp();
 
-    float fab_size = 110.0f; 
+    float fab_size = 110.0f;
     if (g_fab_x < 0 || g_fab_y < 0) {
         g_fab_x = g_w - fab_size - 50.0f;
         g_fab_y = 100.0f;
@@ -169,7 +182,9 @@ void OnFrame() {
         drawList->AddCircleFilled(center, radius, fabBgColor, 32);
         drawList->AddCircle(center, radius, fabBorderColor, 32, 2.5f);
         
-        ImU32 textColor = IM_COL32(255, 255, 255, 255);
+        ImVec4 fabRgb = ImGui::GetStyle().Colors[ImGuiCol_Button];
+        float fabLuma = 0.2126f * fabRgb.x + 0.7152f * fabRgb.y + 0.0722f * fabRgb.z;
+        ImU32 textColor = fabLuma > 0.55f ? IM_COL32(28, 38, 54, 255) : IM_COL32(255, 255, 255, 255);
         float thick = radius * 0.12f;
         float height = radius * 0.9f;
         float width = radius * 0.5f;

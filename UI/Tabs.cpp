@@ -1,7 +1,6 @@
 #include "Tabs.h"
 #include "UIManager.h"
 #include "KeyboardBridge.h"
-#include "presets.h"
 
 #include <cstring>
 #include <deque>
@@ -10,9 +9,7 @@
 #include <cstdlib>
 #include <cstdio>
 #include <algorithm>
-
-extern const char* JS_THREAD_CALL;
-extern const char* JS_DIRECT_CALL;
+#include <sstream>
 
 extern void SaveConfigToFile(const char* content);
 extern void SaveScriptToFile(const char* content);
@@ -30,32 +27,14 @@ namespace Tabs {
 bool s_show_tab_script = true;
 bool s_show_tab_template = true;
 bool s_show_tab_manage = true;
-bool s_show_tab_settings = true; 
+bool s_show_tab_settings = true;
 bool s_show_tab_log = true;
-bool s_show_tab_presets = true;
-
-char s_default_so_name[64] = "libil2cpp.so";
-
-bool s_open_native_call_modal = false;
-char s_nc_offset[32] = "0x0";
-char s_nc_hook_offset[32] = "";
-int s_nc_arg_count = 1;
-char s_nc_arg_count_str[8] = "1";
-char s_nc_arg_content[8][64] = {"0x0"};
-int s_nc_arg_type[8] = {2, 0, 0, 0, 0, 0, 0, 0}; 
-char s_nc_call_count_str[8] = "1";
-char s_nc_interval_str[8] = "10";
-const char* s_arg_types[] = { "int", "float", "pointer", "string" };
-
-bool s_open_dump_modal = false;
-int s_dump_mode_idx = 1;
-const char* s_dump_modes[] = { "全面版 (所有Dll)", "轻量版 (仅Assembly-CSharp)", "超轻量版 (无偏移量)" };
 
 bool s_auto_stop_enable = false;
 int s_auto_stop_interval = 5; 
 double s_auto_stop_timer = 0.0;
 
-char s_scriptBuf[16384] = R"raw(console.log("Frida版本: " + Frida.version);
+char s_scriptBuf[131072] = R"raw(console.log("Frida版本: " + Frida.version);
 console.log("目标架构: " + Process.arch);
 
 if (Java.available) {
@@ -66,18 +45,25 @@ if (Java.available) {
     });
 })raw";
 
-float s_uiScale = 1.0f;
-bool  s_showFps = false; 
+float s_uiScale = 1.02f;
+float s_roundLevel = 0.80f;
+float s_bgAlpha = 0.90f;
+int   s_bgPreset = 1;
+int   s_ctrlPreset = 0;
+int   s_accentPreset = 2;
+bool  s_showFps = false;
 int   s_fps_limit_idx = 0;
-int   s_themeIdx = 2;    
 bool  s_touch_penetration = false;
 
 bool g_hide_elf_header = false;
 bool g_hide_so_info = true; 
 
 std::vector<std::pair<std::string, std::string>> s_custom_templates;
-char  s_new_template_name[64] = ""; 
-int   s_delete_template_idx = -1; 
+std::vector<std::string> s_auto_start_scripts;
+
+char  s_new_template_name[64] = "";
+char  s_script_path[1024] = "";
+int   s_delete_template_idx = -1;
 
 int InputTextCallback(ImGuiInputTextCallbackData* data) {
     if (!KeyboardBridge::HasPending()) return 0;
@@ -122,7 +108,7 @@ void LoadTemplatesFromFile() {
 
     FILE* f = fopen(path.c_str(), "r");
     if (f) {
-        char line[16384];
+        static char line[262144];
         while (fgets(line, sizeof(line), f)) {
             std::string str(line);
             if (!str.empty() && str.back() == '\n') str.pop_back();
@@ -144,22 +130,25 @@ void LoadTemplatesFromFile() {
 }
 
 void PerformSilentSave() {
-    char configStr[8192] = {0};
-    int len = snprintf(configStr, sizeof(configStr), 
-        "ui_scale=%.2f\ntheme=%d\nshow_fps=%d\nfps_limit=%d\nfab_x=%.1f\nfab_y=%.1f\npenetration=%d\n"
-        "tab_script=%d\ntab_template=%d\ntab_manage=%d\ntab_settings=%d\ntab_log=%d\ntab_presets=%d\n"
-        "auto_stop=%d\nauto_stop_int=%d\nso_name=%s\ndump_mode=%d\nhide_elf=%d\nhide_soinfo=%d\n", 
-        s_uiScale, s_themeIdx, s_showFps ? 1 : 0, s_fps_limit_idx, g_fab_x, g_fab_y, s_touch_penetration ? 1 : 0,
-        s_show_tab_script ? 1 : 0, s_show_tab_template ? 1 : 0, s_show_tab_manage ? 1 : 0, s_show_tab_settings ? 1 : 0, s_show_tab_log ? 1 : 0, s_show_tab_presets ? 1 : 0,
-        s_auto_stop_enable ? 1 : 0, s_auto_stop_interval, s_default_so_name, s_dump_mode_idx, g_hide_elf_header ? 1 : 0, g_hide_so_info ? 1 : 0);
+    char configStr[16384] = {0};
+    snprintf(configStr, sizeof(configStr),
+        "ui_scale=%.2f\nbg_preset=%d\nctrl_preset=%d\naccent_preset=%d\nbg_alpha=%.2f\n"
+        "show_fps=%d\nfps_limit=%d\nfab_x=%.1f\nfab_y=%.1f\npenetration=%d\n"
+        "tab_script=%d\ntab_template=%d\ntab_manage=%d\ntab_settings=%d\ntab_log=%d\n"
+        "auto_stop=%d\nauto_stop_int=%d\nhide_elf=%d\nhide_soinfo=%d\nround=%.2f\n",
+        s_uiScale, s_bgPreset, s_ctrlPreset, s_accentPreset, s_bgAlpha,
+        s_showFps ? 1 : 0, s_fps_limit_idx, g_fab_x, g_fab_y, s_touch_penetration ? 1 : 0,
+        s_show_tab_script ? 1 : 0, s_show_tab_template ? 1 : 0, s_show_tab_manage ? 1 : 0, s_show_tab_settings ? 1 : 0, s_show_tab_log ? 1 : 0,
+        s_auto_stop_enable ? 1 : 0, s_auto_stop_interval, g_hide_elf_header ? 1 : 0, g_hide_so_info ? 1 : 0,
+        s_roundLevel);
 
-    len += snprintf(configStr + len, sizeof(configStr) - len, 
-        "nc_offset=%s\nnc_hook_offset=%s\nnc_arg_count=%d\nnc_call_count=%s\nnc_interval=%s\n",
-        s_nc_offset, s_nc_hook_offset, s_nc_arg_count, s_nc_call_count_str, s_nc_interval_str);
-
-    for (int i = 0; i < 8; ++i) {
-        len += snprintf(configStr + len, sizeof(configStr) - len, "nc_arg_type_%d=%d\nnc_arg_content_%d=%s\n", i, s_nc_arg_type[i], i, s_nc_arg_content[i]);
+    std::string autoStartStr = "auto_start=";
+    for (size_t i = 0; i < s_auto_start_scripts.size(); ++i) {
+        autoStartStr += s_auto_start_scripts[i];
+        if (i < s_auto_start_scripts.size() - 1) autoStartStr += "|";
     }
+    autoStartStr += "\n";
+    strncat(configStr, autoStartStr.c_str(), sizeof(configStr) - strlen(configStr) - 1);
 
     SaveConfigToFile(configStr);
     SaveScriptToFile(s_scriptBuf);
@@ -179,6 +168,8 @@ void DrawAll() {
         if (!configStr.empty()) {
             char line[1024];
             const char* ptr = configStr.c_str();
+            int legacyTheme = -1;
+            bool hasScheme = false;
             while (*ptr) {
                 size_t lineLen = strcspn(ptr, "\n");
                 if (lineLen > 0 && lineLen < sizeof(line)) {
@@ -188,7 +179,13 @@ void DrawAll() {
                         *eq = '\0';
                         const char* key = line; const char* val = eq + 1;
                         if (strcmp(key, "ui_scale") == 0) { s_uiScale = atof(val); ImGui::GetIO().FontGlobalScale = s_uiScale; }
-                        else if (strcmp(key, "theme") == 0) { s_themeIdx = atoi(val); }
+                        else if (strcmp(key, "bg_preset") == 0) { s_bgPreset = atoi(val); hasScheme = true; }
+                        else if (strcmp(key, "ctrl_preset") == 0) { s_ctrlPreset = atoi(val); hasScheme = true; }
+                        else if (strcmp(key, "accent_preset") == 0) { s_accentPreset = atoi(val); hasScheme = true; }
+                        else if (strcmp(key, "bg_alpha") == 0) { s_bgAlpha = atof(val); hasScheme = true; }
+                        else if (strcmp(key, "frost") == 0) { float v = atof(val); s_bgAlpha = 0.10f + 0.88f * (v < 0.0f ? 0.0f : (v > 1.0f ? 1.0f : v)); }
+                        else if (strcmp(key, "round") == 0) { s_roundLevel = atof(val); if (s_roundLevel < 0.0f) s_roundLevel = 0.0f; if (s_roundLevel > 1.0f) s_roundLevel = 1.0f; }
+                        else if (strcmp(key, "theme") == 0) { legacyTheme = atoi(val); }
                         else if (strcmp(key, "show_fps") == 0) { s_showFps = (atoi(val) != 0); }
                         else if (strcmp(key, "fps_limit") == 0) { s_fps_limit_idx = atoi(val); }
                         else if (strcmp(key, "fab_x") == 0) { g_fab_x = atof(val); }
@@ -201,35 +198,39 @@ void DrawAll() {
                         else if (strcmp(key, "tab_manage") == 0) { s_show_tab_manage = (atoi(val) != 0); }
                         else if (strcmp(key, "tab_settings") == 0) { s_show_tab_settings = (atoi(val) != 0); }
                         else if (strcmp(key, "tab_log") == 0) { s_show_tab_log = (atoi(val) != 0); }
-                        else if (strcmp(key, "tab_presets") == 0) { s_show_tab_presets = (atoi(val) != 0); }
                         else if (strcmp(key, "auto_stop") == 0) { s_auto_stop_enable = (atoi(val) != 0); }
                         else if (strcmp(key, "auto_stop_int") == 0) { s_auto_stop_interval = atoi(val); }
-                        else if (strcmp(key, "so_name") == 0) { snprintf(s_default_so_name, sizeof(s_default_so_name), "%s", val); }
-                        else if (strcmp(key, "dump_mode") == 0) { s_dump_mode_idx = atoi(val); }
-                        else if (strcmp(key, "nc_offset") == 0) { snprintf(s_nc_offset, sizeof(s_nc_offset), "%s", val); }
-                        else if (strcmp(key, "nc_hook_offset") == 0) { snprintf(s_nc_hook_offset, sizeof(s_nc_hook_offset), "%s", val); }
-                        else if (strcmp(key, "nc_arg_count") == 0) { 
-                            s_nc_arg_count = atoi(val); 
-                            if(s_nc_arg_count < 1) s_nc_arg_count = 1;
-                            if(s_nc_arg_count > 8) s_nc_arg_count = 8;
-                            snprintf(s_nc_arg_count_str, sizeof(s_nc_arg_count_str), "%d", s_nc_arg_count); 
-                        }
-                        else if (strcmp(key, "nc_call_count") == 0) { snprintf(s_nc_call_count_str, sizeof(s_nc_call_count_str), "%s", val); }
-                        else if (strcmp(key, "nc_interval") == 0) { snprintf(s_nc_interval_str, sizeof(s_nc_interval_str), "%s", val); }
-                        else if (strncmp(key, "nc_arg_type_", 12) == 0) {
-                            int idx = atoi(key + 12);
-                            if (idx >= 0 && idx < 8) s_nc_arg_type[idx] = atoi(val);
-                        }
-                        else if (strncmp(key, "nc_arg_content_", 15) == 0) {
-                            int idx = atoi(key + 15);
-                            if (idx >= 0 && idx < 8) snprintf(s_nc_arg_content[idx], sizeof(s_nc_arg_content[idx]), "%s", val);
+                        else if (strcmp(key, "auto_start") == 0) {
+                            s_auto_start_scripts.clear();
+                            std::string valStr(val);
+                            std::stringstream ss(valStr);
+                            std::string item;
+                            while (std::getline(ss, item, '|')) {
+                                if (!item.empty()) s_auto_start_scripts.push_back(item);
+                            }
                         }
                     }
                 }
                 ptr += lineLen; if (*ptr == '\n') ptr++;
             }
+            if (!hasScheme && legacyTheme >= 0) {
+                static const int kBgMap[9]   = { 7, 0, 6, 9, 8, 7, 6, 7, 3 };
+                static const int kCtrlMap[9] = { 9, 8, 2, 5, 4, 7, 3, 8, 8 };
+                static const int kAccMap[9]  = { 2, 8, 2, 7, 4, 6, 3, 1, 8 };
+                int t = legacyTheme > 8 ? 8 : legacyTheme;
+                s_bgPreset = kBgMap[t];
+                s_ctrlPreset = kCtrlMap[t];
+                s_accentPreset = kAccMap[t];
+                s_bgAlpha = 0.94f;
+            }
+            int n = SwatchCount();
+            if (s_bgPreset < 0 || s_bgPreset >= n) s_bgPreset = 0;
+            if (s_ctrlPreset < 0 || s_ctrlPreset >= n) s_ctrlPreset = 0;
+            if (s_accentPreset < 0 || s_accentPreset >= n) s_accentPreset = 0;
+            if (s_bgAlpha < 0.10f) s_bgAlpha = 0.10f;
+            if (s_bgAlpha > 0.98f) s_bgAlpha = 0.98f;
         }
-        ApplyTheme(s_themeIdx); 
+        ApplyColorScheme();
         std::string scriptStr = GetScriptCache();
         if (!scriptStr.empty()) { snprintf(s_scriptBuf, sizeof(s_scriptBuf), "%s", scriptStr.c_str()); }
         
@@ -253,12 +254,11 @@ void DrawAll() {
     }
 
     if (ImGui::BeginTabBar("MainTabs")) {
-        if (s_show_tab_script && ImGui::BeginTabItem("脚本")) { DrawScriptTab();   ImGui::EndTabItem(); }
-        if (s_show_tab_template && ImGui::BeginTabItem("模板")) { DrawTemplateTab(); ImGui::EndTabItem(); }
-        if (s_show_tab_manage && ImGui::BeginTabItem("管理")) { DrawManageTab();   ImGui::EndTabItem(); }
-        if (s_show_tab_presets && ImGui::BeginTabItem("预设")) { DrawPresetsTab(); ImGui::EndTabItem(); }
-        if (s_show_tab_log && ImGui::BeginTabItem("日志")) { DrawLogTab(); ImGui::EndTabItem(); }
-        if (s_show_tab_settings && ImGui::BeginTabItem("设置")) { DrawSettingsTab(); ImGui::EndTabItem(); }
+        if (s_show_tab_script && ImGui::BeginTabItem("  脚本  ###tab_script")) { DrawScriptTab();   ImGui::EndTabItem(); }
+        if (s_show_tab_template && ImGui::BeginTabItem("  模板  ###tab_template")) { DrawTemplateTab(); ImGui::EndTabItem(); }
+        if (s_show_tab_manage && ImGui::BeginTabItem("  管理  ###tab_manage")) { DrawManageTab();   ImGui::EndTabItem(); }
+        if (s_show_tab_log && ImGui::BeginTabItem("  日志  ###tab_log")) { DrawLogTab(); ImGui::EndTabItem(); }
+        if (s_show_tab_settings && ImGui::BeginTabItem("  设置  ###tab_settings")) { DrawSettingsTab(); ImGui::EndTabItem(); }
         ImGui::EndTabBar();
     }
 }

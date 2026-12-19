@@ -4,6 +4,7 @@
 #include <string>
 #include <cstring>
 #include <cstdio>
+#include <algorithm>
 
 extern bool IsJsEngineReady();
 extern int GetJsLogCount();
@@ -48,14 +49,52 @@ namespace Tabs {
             s_custom_templates.push_back({s_new_template_name, s_scriptBuf});
             SaveTemplatesToFile();
             PushLog("[System] 模板已成功保存至内存和本地: " + std::string(s_new_template_name));
-            snprintf(s_new_template_name, sizeof(s_new_template_name), ""); 
+            snprintf(s_new_template_name, sizeof(s_new_template_name), "");
+        }
+
+        ImGui::Spacing(); ImGui::Separator(); ImGui::TextDisabled("按路径执行自定义脚本");
+
+        ImGui::SetNextItemWidth(ImGui::GetContentRegionAvail().x - 110.0f);
+        ImGui::InputTextWithHint("##script_path", "请输入脚本路径...", s_script_path, sizeof(s_script_path), ImGuiInputTextFlags_CallbackAlways, InputTextCallback, s_script_path);
+        if (ImGui::IsItemActivated()) { KeyboardBridge::SetActiveBuffer(s_script_path, sizeof(s_script_path)); KeyboardBridge::Show(); }
+        if (ImGui::IsItemDeactivated()) { KeyboardBridge::Hide(); }
+        ImGui::SameLine();
+        if (ImGui::Button("执行", ImVec2(ImGui::GetContentRegionAvail().x, 0))) {
+            KeyboardBridge::Hide();
+            if (strlen(s_script_path) == 0) {
+                PushLog("[System] 请先输入脚本路径");
+            } else {
+                FILE* f = fopen(s_script_path, "rb");
+                if (!f) {
+                    PushLog("[System] 脚本文件打开失败: " + std::string(s_script_path));
+                } else {
+                    std::string code;
+                    char chunk[4096];
+                    size_t n;
+                    bool tooLarge = false;
+                    while ((n = fread(chunk, 1, sizeof(chunk), f)) > 0) {
+                        code.append(chunk, n);
+                        if (code.size() > 16 * 1024 * 1024) { tooLarge = true; break; }
+                    }
+                    fclose(f);
+                    if (tooLarge) {
+                        PushLog("[System] 脚本文件过大(>16MB): " + std::string(s_script_path));
+                    } else if (code.empty()) {
+                        PushLog("[System] 脚本文件为空: " + std::string(s_script_path));
+                    } else {
+                        ExecuteJs(code, "路径脚本");
+                        PushLog("[System] 已按路径执行脚本: " + std::string(s_script_path));
+                        s_auto_stop_timer = ImGui::GetTime();
+                    }
+                }
+            }
         }
 
         DrawLogArea();
     }
 
     void DrawTemplateTab() {
-        ImGui::TextColored(ImVec4(0.0f, 1.0f, 0.0f, 1.0f), "脚本模板库");
+        ImGui::TextColored(ImVec4(0.0f, 1.0f, 0.0f, 1.0f), "我的自定义模板");
         ImGui::Separator();
 
         if (s_custom_templates.empty()) {
@@ -65,7 +104,9 @@ namespace Tabs {
             ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.8f, 0.2f, 0.2f, 0.9f));
             if (ImGui::Button("清空所有自定义脚本", ImVec2(-1, 30))) {
                 s_custom_templates.clear();
+                s_auto_start_scripts.clear();
                 SaveTemplatesToFile();
+                PerformSilentSave();
             }
             ImGui::PopStyleColor(2);
             ImGui::Spacing();
@@ -73,22 +114,40 @@ namespace Tabs {
             ImGui::BeginChild("TemplateList", ImVec2(-1, 200), true);
             for (int i = 0; i < (int)s_custom_templates.size(); ++i) {
                 ImGui::PushID(s_custom_templates[i].first.c_str());
-                if (ImGui::Button(s_custom_templates[i].first.c_str(), ImVec2(ImGui::GetContentRegionAvail().x - 45, 40))) {
+                
+                bool isAutoStart = std::find(s_auto_start_scripts.begin(), s_auto_start_scripts.end(), s_custom_templates[i].first) != s_auto_start_scripts.end();
+                
+                if (ImGui::Checkbox("自启", &isAutoStart)) {
+                    if (isAutoStart) {
+                        s_auto_start_scripts.push_back(s_custom_templates[i].first);
+                    } else {
+                        s_auto_start_scripts.erase(std::remove(s_auto_start_scripts.begin(), s_auto_start_scripts.end(), s_custom_templates[i].first), s_auto_start_scripts.end());
+                    }
+                    PerformSilentSave(); 
+                }
+                
+                ImGui::SameLine();
+
+                if (ImGui::Button(s_custom_templates[i].first.c_str(), ImVec2(ImGui::GetContentRegionAvail().x - 50, 0))) {
                     ExecuteJs(s_custom_templates[i].second, "模板-" + s_custom_templates[i].first);
                     s_auto_stop_timer = ImGui::GetTime(); 
                 }
                 ImGui::SameLine();
+                
                 ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.6f, 0.1f, 0.1f, 0.8f));
                 ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.8f, 0.2f, 0.2f, 0.9f));
-                if (ImGui::Button("×", ImVec2(35, 40))) { s_delete_template_idx = i; }
+                if (ImGui::Button("×", ImVec2(35, 0))) { s_delete_template_idx = i; }
                 ImGui::PopStyleColor(2);
                 ImGui::PopID();
             }
             ImGui::EndChild();
 
-            if (s_delete_template_idx >= 0 && s_delete_template_idx < s_custom_templates.size()) {
+            if (s_delete_template_idx >= 0 && s_delete_template_idx < (int)s_custom_templates.size()) {
+                std::string nameToDel = s_custom_templates[s_delete_template_idx].first;
                 s_custom_templates.erase(s_custom_templates.begin() + s_delete_template_idx);
+                s_auto_start_scripts.erase(std::remove(s_auto_start_scripts.begin(), s_auto_start_scripts.end(), nameToDel), s_auto_start_scripts.end());
                 SaveTemplatesToFile();
+                PerformSilentSave();
                 s_delete_template_idx = -1; 
             }
         }
