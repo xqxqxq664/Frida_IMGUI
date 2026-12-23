@@ -4,7 +4,7 @@
 
 ## 1. 项目介绍
 
-Frida_IMGUI 是运行在App内部的Frida控制台。将frida-gumjs打包进共享库，通过注入进安卓App，用ImGui渲染Frida控制台的项目。
+Frida_IMGUI 是纯安卓端运行在App内部的Frida控制台。将frida-gumjs打包进共享库，通过注入进安卓App，用ImGui渲染Frida控制台的项目。
 
 ## 2. 项目优势
 
