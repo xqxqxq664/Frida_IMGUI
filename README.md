@@ -2,6 +2,10 @@
 
 # Frida_IMGUI
 
+![License](https://img.shields.io/badge/License-MIT-green)
+![Stars](https://img.shields.io/github/stars/xqxqxq664/Frida_IMGUI?style=flat&logo=github)
+![Downloads](https://img.shields.io/github/downloads/xqxqxq664/Frida_IMGUI/total?color=blue)
+
 ## 1. 项目介绍
 
 Frida_IMGUI 是纯安卓端运行在App内部的Frida控制台。将frida-gumjs打包进共享库，通过注入进安卓App，用ImGui渲染Frida控制台的项目。
