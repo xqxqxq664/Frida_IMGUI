@@ -54,6 +54,8 @@ invoke-static {v0}, Ljava/lang/System;->loadLibrary(Ljava/lang/String;)V
 - Dear ImGui：提供了极其强大的即时渲染 UI 框架。
 - Frida：提供了顶级的动态插桩技术与 GumJS 脚本引擎。
 
+如果您喜欢本项目，请给项目点一个 ⭐ Star，这将是对作者最大的鼓励！
+
 仅供合法授权的安全研究与学习，不当使用后果自负。
 
 本项目基于 MIT License 协议开源。
