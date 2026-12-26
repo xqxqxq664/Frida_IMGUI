@@ -2,6 +2,10 @@
 
 # Frida_IMGUI
 
+![License](https://img.shields.io/badge/License-MIT-green)
+![Stars](https://img.shields.io/github/stars/xqxqxq664/Frida_IMGUI?style=flat&logo=github)
+![Downloads](https://img.shields.io/github/downloads/xqxqxq664/Frida_IMGUI/total?color=blue)
+
 ## 1. Introduction
 
 Frida_IMGUI is a Frida console that runs entirely inside an Android app. It packages frida-gumjs into a shared library, injects it into an Android app, and renders the Frida console with ImGui.
