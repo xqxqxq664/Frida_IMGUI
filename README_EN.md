@@ -54,6 +54,8 @@ This project would not be possible without the following excellent open-source p
 - Dear ImGui: provides an extremely powerful immediate-mode rendering UI framework.
 - Frida: provides top-tier dynamic instrumentation technology and the GumJS scripting engine.
 
+If you find this project useful, please consider giving it a ⭐ Star — it's the best way to support the author!
+
 For legally authorized security research and learning only. Misuse is at your own risk.
 
 This project is open source under the MIT License.
